@@ -147,6 +147,39 @@ Calling `InTx` on a transaction runner creates a savepoint. Nested transactions
 inherit the outer transaction's isolation settings; only the outer pool retries
 the whole transaction.
 
+### Send a batch
+
+Use `SendBatchFunc` to send several statements in one round trip. Register
+callbacks on the queued queries to read their results:
+
+```go
+var users []User
+err := pool.SendBatchFunc(ctx, func() *pgx.Batch {
+  batch := &pgx.Batch{}
+  batch.Queue("UPDATE users SET name = $1 WHERE id = $2", "Ada", userID)
+  batch.Queue("SELECT id, name FROM users ORDER BY id").Query(func(rows pgx.Rows) (err error) {
+    users, err = pgx.CollectRows(rows, pgx.RowToStructByName[User])
+    return err
+  })
+  return batch
+})
+if err != nil {
+  return err
+}
+```
+
+The batch runs as one implicit transaction. The pool automatically retries
+retryable errors. For a batch, it calls the function again and sends the entire
+batch once more, so return a new batch on every call. Result callbacks can also
+run again during retries. A batch can queue its own `BEGIN` and `COMMIT`.
+`SendBatchFunc` rolls back a transaction that a batch leaves open and returns
+`ErrBatchTxOpen`.
+
+Retries are safe for batches that are atomic or idempotent. A batch that commits
+a transaction and then queues further statements can apply the committed part
+again on retry. Use `WithDisableRetries` for batches that are not safe to send
+twice.
+
 ### Share query code
 
 Accept a `crdbpgx.Runner` in helpers that should work both inside and outside a
