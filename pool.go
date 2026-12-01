@@ -451,8 +451,53 @@ func (t crdbTx) QueryRowFunc(ctx context.Context, rowFunc func(ctx context.Conte
 
 // SendBatch sends a batch of queries to the database for execution.
 // Note that batch operations do not have automatic retry logic.
+// Use [Pool.SendBatchFunc] for a batch with retries.
 func (p *Pool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	return p.pool.SendBatch(p.contextForDBOp(ctx), b)
+}
+
+// ErrBatchTxOpen is returned by [Pool.SendBatchFunc] when a successful batch
+// leaves a transaction open on its connection.
+var ErrBatchTxOpen = errors.New("crdbpgx: batch left a transaction open")
+
+// SendBatchFunc sends the batch returned by batchFunc and reads all of its results.
+// Callbacks registered on the queued queries are called with their results.
+// The operation includes automatic retry logic for retryable and resettable errors.
+//
+// A retry sends the entire batch again. batchFunc is called once per attempt
+// and should return a new batch each time. batchFunc and the result callbacks
+// may run again on retry and should avoid external side effects.
+//
+// A batch runs as a single implicit transaction unless it queues its own BEGIN
+// and COMMIT. A transaction left open by a failed batch is rolled back before
+// the next attempt. A transaction left open by a successful batch is rolled
+// back and reported as [ErrBatchTxOpen]. Batches that use [pgx.Batch.BeginTx]
+// are not supported.
+//
+// Retries are safe for batches that are atomic or idempotent. A batch that
+// commits a transaction and then queues further statements can apply the
+// committed part again on retry. As with other pool operations, a resettable
+// error can follow a commit that was applied. Use [WithDisableRetries] for
+// batches that are not safe to send twice.
+func (p *Pool) SendBatchFunc(ctx context.Context, batchFunc func() *pgx.Batch) error {
+	return p.withRetries(ctx, func(conn *pgxpool.Conn) error {
+		ctx := p.contextForDBOp(ctx)
+		c := conn.Conn()
+
+		err := c.SendBatch(ctx, batchFunc()).Close()
+		if c.IsClosed() || c.PgConn().TxStatus() == 'I' {
+			return err
+		}
+
+		// Roll back so that the next attempt and later operations get an idle connection.
+		if _, rollbackErr := c.Exec(ctx, "ROLLBACK"); rollbackErr != nil {
+			// The retry loop replaces a closed connection.
+			_ = c.Close(ctx)
+			return cmp.Or(err, rollbackErr)
+		}
+
+		return cmp.Or(err, ErrBatchTxOpen)
+	})
 }
 
 // Stat returns statistics about the connection pool.

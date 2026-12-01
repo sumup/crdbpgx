@@ -112,6 +112,164 @@ func TestIntegrationPool_InTx(t *testing.T) {
 	}
 }
 
+func TestIntegrationPool_SendBatchFunc(t *testing.T) {
+	t.Parallel()
+
+	newTable := func(t *testing.T, pool *Pool) string {
+		t.Helper()
+
+		table := pgx.Identifier{"crdbpgx_" + strings.ToLower(rand.Text())}.Sanitize()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, pool.ExecFunc(ctx, func(_ context.Context, _ pgconn.CommandTag, err error) error {
+			return err
+		}, "CREATE TABLE "+table+" (value INT)"))
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			assert.NoError(t, pool.ExecFunc(cleanupCtx, func(_ context.Context, _ pgconn.CommandTag, err error) error {
+				return err
+			}, "DROP TABLE "+table))
+		})
+		return table
+	}
+
+	countRows := func(t *testing.T, pool *Pool, table string) int {
+		t.Helper()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		rows, err := pool.QueryRow(ctx, pgx.RowTo[int], "SELECT count(*) FROM "+table)
+		require.NoError(t, err)
+		return rows
+	}
+
+	t.Run("runs the result callbacks", func(t *testing.T) {
+		t.Parallel()
+
+		pool := newIntegrationPool(t, 1)
+		table := newTable(t, pool)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		var (
+			inserted int64
+			values   []int
+		)
+		require.NoError(t, pool.SendBatchFunc(ctx, func() *pgx.Batch {
+			batch := &pgx.Batch{}
+			batch.Queue("INSERT INTO "+table+" VALUES ($1), ($2)", 1, 2).Exec(func(tag pgconn.CommandTag) error {
+				inserted = tag.RowsAffected()
+				return nil
+			})
+			batch.Queue("SELECT value FROM " + table + " ORDER BY value").Query(func(rows pgx.Rows) (err error) {
+				values, err = pgx.CollectRows(rows, pgx.RowTo[int])
+				return err
+			})
+			return batch
+		}))
+		assert.EqualValues(t, 2, inserted)
+		assert.Equal(t, []int{1, 2}, values)
+	})
+
+	for _, tc := range []struct {
+		name           string
+		disableRetries bool
+		alwaysRetry    bool
+		wantAttempts   int
+		wantRows       int
+	}{
+		{name: "retries the entire batch", wantAttempts: 2, wantRows: 1},
+		{name: "stops at the retry limit", alwaysRetry: true, wantAttempts: 3},
+		{name: "honors disabled retries", disableRetries: true, wantAttempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pool := newIntegrationPool(t, 1, WithMaxRetries(2))
+			table := newTable(t, pool)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			if tc.disableRetries {
+				ctx = WithDisableRetries(ctx)
+			}
+			var attempts int
+			err := pool.SendBatchFunc(ctx, func() *pgx.Batch {
+				attempts++
+				shouldFail := attempts == 1 || tc.alwaysRetry
+
+				// Retry errors are only injected into explicit transactions.
+				// The failed attempt leaves an aborted transaction behind for the pool to roll back.
+				batch := &pgx.Batch{}
+				batch.Queue("SET inject_retry_errors_enabled = " + strconv.FormatBool(shouldFail))
+				batch.Queue("BEGIN")
+				batch.Queue("INSERT INTO " + table + " VALUES (1)")
+				batch.Queue("COMMIT")
+				return batch
+			})
+			if tc.wantRows == 1 {
+				require.NoError(t, err)
+			} else {
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, err, &pgErr)
+				assert.Equal(t, CrdbRetryErrCode, pgErr.Code)
+			}
+			if tc.alwaysRetry {
+				var maxRetry *MaxRetryError
+				require.ErrorAs(t, err, &maxRetry)
+			}
+			assert.Equal(t, tc.wantAttempts, attempts)
+			assert.Equal(t, tc.wantRows, countRows(t, pool, table), "failed attempts must roll back their writes")
+		})
+	}
+
+	t.Run("rolls back a transaction left open", func(t *testing.T) {
+		t.Parallel()
+
+		pool := newIntegrationPool(t, 1)
+		table := newTable(t, pool)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		var attempts int
+		err := pool.SendBatchFunc(ctx, func() *pgx.Batch {
+			attempts++
+
+			batch := &pgx.Batch{}
+			batch.Queue("BEGIN")
+			batch.Queue("INSERT INTO " + table + " VALUES (1)")
+			return batch
+		})
+		require.ErrorIs(t, err, ErrBatchTxOpen)
+		assert.Equal(t, 1, attempts)
+		assert.Equal(t, 0, countRows(t, pool, table), "the open transaction must be rolled back")
+	})
+
+	t.Run("returns non-retryable errors", func(t *testing.T) {
+		t.Parallel()
+
+		pool := newIntegrationPool(t, 1)
+		table := newTable(t, pool)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		var attempts int
+		err := pool.SendBatchFunc(ctx, func() *pgx.Batch {
+			attempts++
+
+			batch := &pgx.Batch{}
+			batch.Queue("INSERT INTO " + table + " VALUES (1)")
+			batch.Queue("INSERT INTO " + table + " VALUES ('not a number')")
+			return batch
+		})
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		assert.Equal(t, 1, attempts)
+		assert.Equal(t, 0, countRows(t, pool, table), "the implicit transaction must be rolled back")
+	})
+}
+
 func TestIntegrationNodeConnectionBalancer_Rebalance(t *testing.T) {
 	t.Parallel()
 
