@@ -25,6 +25,7 @@ type tracerConfig struct {
 	tracerProvider           trace.TracerProvider
 	attributes               []attribute.KeyValue
 	spanName                 SpanNameFunc
+	spanErrorFilter          func(error) bool
 	disableConnectionDetails bool
 	disableSQLStatement      bool
 	includeQueryParameters   bool
@@ -63,6 +64,16 @@ type SpanNameFunc func(context.Context, string) string
 func WithSpanNameFunc(fn SpanNameFunc) TracerOption {
 	return func(cfg *tracerConfig) {
 		cfg.spanName = fn
+	}
+}
+
+// WithSpanErrorFilter controls which query and batch errors are reported on spans.
+// Return true to keep the default error reporting. Return false to omit error
+// status and error attributes. The filter must be safe for concurrent calls.
+// A nil filter uses the default behavior. Operation metrics are unaffected.
+func WithSpanErrorFilter(filter func(error) bool) TracerOption {
+	return func(cfg *tracerConfig) {
+		cfg.spanErrorFilter = filter
 	}
 }
 
@@ -195,7 +206,7 @@ func (t *Tracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQ
 	if !ok {
 		return
 	}
-	finishSpan(span, data.Err)
+	t.finishSpan(span, data.Err)
 }
 
 // TraceBatchStart starts one client span for SendBatch, ending when its results
@@ -235,13 +246,17 @@ func (t *Tracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 // TraceBatchEnd completes this tracer's aggregate batch span.
 func (t *Tracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchEndData) {
 	if span, ok := ctx.Value(batchSpanKey{t}).(trace.Span); ok {
-		finishSpan(span, data.Err)
+		t.finishSpan(span, data.Err)
 	}
 }
 
-func finishSpan(span trace.Span, err error) {
+func (t *Tracer) finishSpan(span trace.Span, err error) {
 	defer span.End()
-	if attrs := operationErrorAttributes(err); len(attrs) > 0 {
+	if !span.IsRecording() {
+		return
+	}
+	filter := t.config.spanErrorFilter
+	if attrs := operationErrorAttributes(err); len(attrs) > 0 && (filter == nil || filter(err)) {
 		span.SetAttributes(attrs...)
 		span.SetStatus(codes.Error, "")
 	}
