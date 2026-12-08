@@ -2,6 +2,7 @@ package crdbotel_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -111,6 +112,38 @@ func TestTracer_QuerySpans(t *testing.T) {
 			assert.Empty(t, span.Events(), "returned errors do not produce duplicate exception events")
 		})
 	}
+}
+
+func TestTracer_SpanErrorFilter(t *testing.T) {
+	t.Parallel()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	tracer := crdbotel.NewTracer(
+		crdbotel.WithTracerProvider(provider),
+		crdbotel.WithSpanErrorFilter(func(err error) bool {
+			return !errors.Is(err, context.Canceled)
+		}),
+	)
+	ctx := t.Context()
+	canceled := fmt.Errorf("operation: %w", context.Canceled)
+	query := tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
+	tracer.TraceQueryEnd(query, nil, pgx.TraceQueryEndData{Err: canceled})
+
+	batch := tracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+	tracer.TraceBatchQuery(batch, nil, pgx.TraceBatchQueryData{
+		Err: &pgconn.PgError{Code: "23505", Message: "duplicate key"},
+	})
+	tracer.TraceBatchEnd(batch, nil, pgx.TraceBatchEndData{Err: canceled})
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 3)
+	for _, span := range []sdktrace.ReadOnlySpan{spans[0], spans[2]} {
+		assert.Equal(t, codes.Unset, span.Status().Code)
+		attrs := attribute.NewSet(span.Attributes()...)
+		assert.False(t, attrs.HasValue("error.type"))
+	}
+	assert.Equal(t, codes.Error, spans[1].Status().Code)
+	assert.Contains(t, spans[1].Attributes(), attribute.String("db.response.status_code", "23505"))
 }
 
 // ambientSpanTracer models a pgx tracer that uses the active context span to
