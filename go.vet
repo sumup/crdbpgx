@@ -1,0 +1,1 @@
+enable importers github.com/sumup/crdbpgx/internal/txcheck.Analyzer

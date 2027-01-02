@@ -55,6 +55,13 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Test transaction vet checks
+        env:
+          GOTOOLCHAIN: go1.28rc1
+          GOEXPERIMENT: vetfiles
+          GOWORK: "off"
+        run: go test ./internal/txcheck
+
       - name: Test standalone OpenTelemetry release
         if: startsWith(github.ref, 'refs/tags/crdbotel/')
         run: GOWORK=off go -C crdbotel test -race -timeout 1m ./...
